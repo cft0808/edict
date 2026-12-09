@@ -47,6 +47,7 @@ KNOWN_MODELS = [
     {'id': 'copilot/gemini-2.5-pro',      'label': 'Gemini 2.5 Pro',    'provider': 'Copilot'},
     {'id': 'copilot/o3-mini',             'label': 'o3-mini',           'provider': 'Copilot'},
     {'id': 'minimax/MiniMax-M3.1-Flash',  'label': 'MiniMax M3.1 Flash', 'provider': 'MiniMax'},
+    {'id': 'minimax/MiniMax-M4',          'label': 'MiniMax M4',         'provider': 'MiniMax'},
     {'id': 'minimax/MiniMax-M3',          'label': 'MiniMax M3',         'provider': 'MiniMax'},
 ]
 

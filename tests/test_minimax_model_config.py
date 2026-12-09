@@ -9,7 +9,7 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODELS = ['MiniMax-M3.1-Flash', 'MiniMax-M3']
+MODELS = ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3']
 
 
 def load_module(relative_path, monkeypatch):
