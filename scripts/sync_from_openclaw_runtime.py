@@ -5,7 +5,7 @@ import time
 import datetime
 import traceback
 import logging
-from file_lock import atomic_json_write, atomic_json_read
+from file_lock import atomic_json_update, atomic_json_write
 from utils import get_openclaw_home
 
 log = logging.getLogger('sync_runtime')
@@ -306,20 +306,16 @@ def main():
         # ── 保留已有的 JJC-* 旨意任务（不覆盖皇上下旨记录）──
         # JJC 任务的 now 字段由 Agent 自己通过 kanban_update.py progress 命令主动上报，
         # 不再从会话日志中被动抓取。这里只做合并，不做 activity 映射。
-        existing_tasks_file = DATA / 'tasks_source.json'
-        if existing_tasks_file.exists():
-            try:
-                existing = json.loads(existing_tasks_file.read_text())
-                jjc_existing = [t for t in existing if str(t.get('id', '')).startswith('JJC')]
-                
-                # 去掉 tasks 里已有的 JJC（以防重复），再把旨意放到最前面
-                tasks = [t for t in tasks if not str(t.get('id', '')).startswith('JJC')]
-                tasks = jjc_existing + tasks
-            except Exception as e:
-                log.error(f'merge existing JJC tasks failed: {e}')
-                pass
+        def merge_existing_tasks(existing):
+            if not isinstance(existing, list):
+                return tasks
+            jjc_existing = [
+                t for t in existing
+                if isinstance(t, dict) and str(t.get('id', '')).startswith('JJC')
+            ]
+            return jjc_existing + [t for t in tasks if not str(t['id']).startswith('JJC')]
 
-        atomic_json_write(DATA / 'tasks_source.json', tasks)
+        tasks = atomic_json_update(DATA / 'tasks_source.json', merge_existing_tasks)
 
         duration_ms = int((time.time() - start) * 1000)
         write_status(
