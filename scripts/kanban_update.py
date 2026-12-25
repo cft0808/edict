@@ -19,8 +19,11 @@
   # 添加流转记录
   python3 kanban_update.py flow JJC-20260223-012 "中书省" "门下省" "规划方案提交审核"
 
-  # 完成任务
+  # 完成任务（执行部门提交审查）
   python3 kanban_update.py done JJC-20260223-012 "/path/to/output" "任务完成摘要"
+
+  # 最终回奏并收口（太子回奏皇上：原子写入 flow_log、置为 Done 并关闭调度器）
+  python3 kanban_update.py complete JJC-20260223-012 "任务完成摘要" ["/path/to/output"]
 
   # 添加/更新子任务 todo
   python3 kanban_update.py todo JJC-20260223-012 1 "实现API接口" in-progress
@@ -160,10 +163,10 @@ def _append_audit(task_id, agent, action, old_val=None, new_val=None, reason="")
 
 # ── 越权检测（Agent 权限策略）──
 AGENT_POLICY = {
-    "taizi":    {"role": "coordination", "commands": {"create", "state", "flow", "progress", "todo", "memory", "task-memo"}},
-    "zhongshu": {"role": "coordination", "commands": {"state", "flow", "progress", "todo", "memory", "task-memo", "delegate"}},
+    "taizi":    {"role": "coordination", "commands": {"create", "state", "flow", "complete", "finalize", "progress", "todo", "memory", "task-memo"}},
+    "zhongshu": {"role": "coordination", "commands": {"state", "flow", "complete", "finalize", "progress", "todo", "memory", "task-memo", "delegate"}},
     "menxia":   {"role": "coordination", "commands": {"state", "flow", "progress", "todo", "confirm", "memory", "task-memo"}},
-    "shangshu": {"role": "coordination", "commands": {"state", "flow", "progress", "todo", "confirm", "delegate", "memory", "task-memo", "shared-memo"}},
+    "shangshu": {"role": "coordination", "commands": {"state", "flow", "complete", "finalize", "progress", "todo", "confirm", "delegate", "memory", "task-memo", "shared-memo"}},
     "zaochao":  {"role": "coordination", "commands": {"progress", "todo", "memory"}},
     "hubu":     {"role": "execution", "commands": {"progress", "todo", "done", "block", "memory", "task-memo", "delegate-result"}},
     "libu":     {"role": "execution", "commands": {"progress", "todo", "done", "block", "memory", "task-memo", "delegate-result"}},
@@ -398,7 +401,11 @@ def cmd_state(task_id, new_state, now_text=None):
             t['org'] = STATE_ORG_MAP[new_state]
         if now_text:
             t['now'] = now_text
-        t['updatedAt'] = now_iso()
+        ts = now_iso()
+        if new_state == 'Done':
+            t.setdefault('completedAt', ts)
+            _disable_scheduler_completed(t)
+        t['updatedAt'] = ts
         return tasks
     atomic_json_update(TASKS_FILE, modifier, [])
     _trigger_refresh()
@@ -413,28 +420,131 @@ def cmd_state(task_id, new_state, now_text=None):
         _append_audit(task_id, _infer_agent_id_from_runtime(), 'state', old_state[0], new_state, now_text or '')
 
 
+_FINAL_REPORT_MARKERS = ('回奏皇上', '✅ 回奏', '最终回奏')
+
+
+def _is_final_report_flow(to_dept, remark):
+    """Return True when a flow entry represents the final report back to the Emperor."""
+    if (to_dept or '').strip() != '皇上':
+        return False
+    text = remark or ''
+    return any(marker in text for marker in _FINAL_REPORT_MARKERS)
+
+
+def _disable_scheduler_completed(task):
+    """Mark task scheduler as disabled/completed so periodic scan will not re-dispatch."""
+    sched = task.setdefault('_scheduler', {})
+    if not isinstance(sched, dict):
+        sched = {}
+        task['_scheduler'] = sched
+    sched['enabled'] = False
+    sched['lastDispatchStatus'] = 'completed'
+    sched['stallSince'] = None
+    return sched
+
+
+def _apply_complete_fields(task, summary='', output_path='', ts=None):
+    """Atomically finalize a task into Done and close its scheduler."""
+    ts = ts or now_iso()
+    task['state'] = 'Done'
+    task['org'] = '皇上'
+    if not task.get('completedAt'):
+        task['completedAt'] = ts
+    if summary:
+        task['now'] = summary
+    elif not task.get('now'):
+        task['now'] = '已回奏皇上，任务完成'
+    if output_path:
+        task['output'] = output_path
+        p = pathlib.Path(output_path)
+        if p.exists():
+            mtime = datetime.datetime.fromtimestamp(p.stat().st_mtime).strftime('%Y-%m-%d %H:%M:%S')
+            task['outputMeta'] = {"exists": True, "lastModified": mtime}
+        else:
+            task['outputMeta'] = {"exists": False, "lastModified": None}
+    _disable_scheduler_completed(task)
+    task['updatedAt'] = ts
+
+
 def cmd_flow(task_id, from_dept, to_dept, remark):
-    """添加流转记录（原子操作）"""
+    """添加流转记录（原子操作）；若为最终回奏皇上则同时原子收口为 Done 并关闭调度器。"""
     clean_remark = _sanitize_remark(remark)
     agent_id = _infer_agent_id_from_runtime()
     agent_label = _AGENT_LABELS.get(agent_id, agent_id)
+    is_final = _is_final_report_flow(to_dept, clean_remark)
     def modifier(tasks):
         t = find_task(tasks, task_id)
         if not t:
             log.error(f'任务 {task_id} 不存在')
             return tasks
+        ts = now_iso()
         t.setdefault('flow_log', []).append({
-            "at": now_iso(), "from": from_dept, "to": to_dept, "remark": clean_remark,
+            "at": ts, "from": from_dept, "to": to_dept, "remark": clean_remark,
             "agent": agent_id, "agentLabel": agent_label,
         })
-        # 同步更新 org，使看板能正确显示当前所属部门
-        t['org'] = to_dept
-        t['updatedAt'] = now_iso()
+        if is_final:
+            _apply_complete_fields(t, summary=clean_remark, ts=ts)
+        else:
+            # 同步更新 org，使看板能正确显示当前所属部门
+            t['org'] = to_dept
+            t['updatedAt'] = ts
         return tasks
     atomic_json_update(TASKS_FILE, modifier, [])
     _trigger_refresh()
     log.info(f'✅ {task_id} 流转记录: {from_dept} → {to_dept}')
     _append_audit(task_id, _infer_agent_id_from_runtime(), 'flow', from_dept, to_dept, clean_remark)
+
+
+def cmd_complete(task_id, summary='', output_path=''):
+    """原子、幂等地完成最终回奏收口：写入回奏流转记录、置为 Done 并关闭调度器。"""
+    clean_summary = _sanitize_remark(summary or '任务已完成')
+    agent_id = _infer_agent_id_from_runtime()
+    agent_label = _AGENT_LABELS.get(agent_id, agent_id)
+    from_dept = agent_label if agent_label in ('太子', '中书省', '尚书省') else '太子'
+    old_state = [None]
+    already_done = [False]
+    found = [False]
+
+    def modifier(tasks):
+        t = find_task(tasks, task_id)
+        if not t:
+            log.error(f'任务 {task_id} 不存在')
+            return tasks
+        found[0] = True
+        old_state[0] = t.get('state')
+        ts = now_iso()
+        flow_log = t.setdefault('flow_log', [])
+        has_final_flow = any(
+            _is_final_report_flow(entry.get('to'), entry.get('remark'))
+            for entry in flow_log
+        )
+        if t.get('state') == 'Done' and has_final_flow:
+            already_done[0] = True
+            _apply_complete_fields(t, summary='', output_path=output_path, ts=ts)
+            return tasks
+
+        remark = clean_summary if any(m in clean_summary for m in _FINAL_REPORT_MARKERS) else f'✅ 回奏皇上：{clean_summary}'
+        if not has_final_flow:
+            flow_log.append({
+                "at": ts,
+                "from": from_dept,
+                "to": "皇上",
+                "remark": remark,
+                "agent": agent_id,
+                "agentLabel": agent_label,
+            })
+        _apply_complete_fields(t, summary=clean_summary, output_path=output_path, ts=ts)
+        return tasks
+
+    atomic_json_update(TASKS_FILE, modifier, [])
+    _trigger_refresh()
+    if not found[0]:
+        return
+    if already_done[0]:
+        log.info(f'ℹ️ {task_id} 已收口（幂等跳过重复回奏）')
+    else:
+        log.info(f'✅ {task_id} 已回奏皇上并收口: {old_state[0]} → Done')
+    _append_audit(task_id, agent_id, 'complete', old_state[0], 'Done', clean_summary)
 
 
 def cmd_done(task_id, output_path='', summary=''):
@@ -962,6 +1072,8 @@ if __name__ == '__main__':
         cmd_state(args[1], args[2], args[3] if len(args)>3 else None)
     elif cmd == 'flow':
         cmd_flow(args[1], args[2], args[3], args[4])
+    elif cmd in ('complete', 'finalize'):
+        cmd_complete(args[1], args[2] if len(args) > 2 else '', args[3] if len(args) > 3 else '')
     elif cmd == 'done':
         cmd_done(args[1], args[2] if len(args)>2 else '', args[3] if len(args)>3 else '')
     elif cmd == 'block':

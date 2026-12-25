@@ -91,9 +91,9 @@ python3 scripts/kanban_update.py flow JJC-xxx "太子" "中书省" "📋 旨意�
 
 当中书省完成门下审议与尚书执行整条链路，并返回最终结果后，太子必须：
 1. 在飞书**原对话**中回复皇上完整结果
-2. 更新看板：
+2. 调用统一的原子收口命令更新看板（同一操作写入回奏流转记录、将任务置为 `Done` 并关闭调度器）：
 ```bash
-python3 scripts/kanban_update.py flow JJC-xxx "太子" "皇上" "✅ 回奏皇上：[摘要]"
+python3 scripts/kanban_update.py complete JJC-xxx "[摘要]"
 ```
 
 ---
@@ -117,6 +117,7 @@ JJC-xxx 进展：[简述]
 python3 scripts/kanban_update.py create <id> "<title>" <state> <org> <official>
 python3 scripts/kanban_update.py state <id> <state> "<说明>"
 python3 scripts/kanban_update.py flow <id> "<from>" "<to>" "<remark>"
+python3 scripts/kanban_update.py complete <id> "<摘要>" ["<output>"]
 python3 scripts/kanban_update.py done <id> "<output>" "<summary>"
 python3 scripts/kanban_update.py progress <id> "<当前在做什么>" "<计划1✅|计划2🔄|计划3>"
 ```
