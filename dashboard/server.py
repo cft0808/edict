@@ -221,6 +221,11 @@ def handle_task_action(task_id, action, reason):
         task['state'] = task.get('_prev_state', 'Doing')
         task['block'] = '无'
         task['now'] = f'▶️ 已恢复执行'
+        task.pop('completedAt', None)
+        sched = _ensure_scheduler(task)
+        sched['enabled'] = True
+        if sched.get('lastDispatchStatus') == 'completed':
+            sched['lastDispatchStatus'] = 'idle'
 
     if action in ('stop', 'cancel'):
         task['_prev_state'] = old_state  # Save for resume
@@ -759,9 +764,15 @@ def handle_review_action(task_id, action, comment=''):
             if total > 0 and completed < total:
                 return {'ok': False, 'error': f'子任务尚未全部完成（{completed}/{total}），不能直接准奏完结'}
             task['state'] = 'Done'
+            task['org'] = '皇上'
+            task.setdefault('completedAt', now_iso())
             task['now'] = '御批通过，任务完成'
             remark = f'✅ 御批准奏：{comment or "审查通过"}'
             to_dept = '皇上'
+            sched = _ensure_scheduler(task)
+            sched['enabled'] = False
+            sched['lastDispatchStatus'] = 'completed'
+            sched['stallSince'] = None
     elif action == 'reject':
         round_num = (task.get('review_round') or 0) + 1
         task['review_round'] = round_num
@@ -1147,6 +1158,71 @@ def get_scheduler_state(task_id):
     }
 
 
+_FINAL_REPORT_FLOW_MARKERS = ('回奏皇上', '✅ 回奏', '最终回奏', '✅ 御批准奏')
+
+
+def _find_final_report_flow(task):
+    """Return the latest final-report flow_log entry if the task was already reported
+    to the Emperor and not explicitly resumed afterwards; otherwise return None."""
+    flow_log = task.get('flow_log') or []
+    for entry in reversed(flow_log):
+        if not isinstance(entry, dict):
+            continue
+        sender = (entry.get('from') or '').strip()
+        if sender == '太子调度':
+            continue
+        remark = entry.get('remark') or ''
+        if sender == '皇上' and '恢复' in remark:
+            return None
+        to_dept = (entry.get('to') or '').strip()
+        if to_dept == '皇上' and any(marker in remark for marker in _FINAL_REPORT_FLOW_MARKERS):
+            return entry
+    return None
+
+
+def _is_task_finalized(task):
+    """Defensive check: return True if a task is already completed/reported and must
+    not be retried, escalated, rolled back, or re-dispatched by the scheduler."""
+    if not task:
+        return True
+    if task.get('state', '') in _TERMINAL_STATES or task.get('archived'):
+        return True
+    if task.get('completedAt'):
+        return True
+    sched = task.get('_scheduler')
+    if isinstance(sched, dict):
+        if sched.get('enabled') is False:
+            return True
+        if sched.get('lastDispatchStatus') == 'completed':
+            return True
+    return _find_final_report_flow(task) is not None
+
+
+def _reconcile_finalized_task(task):
+    """Close out a task that carries an explicit completion marker (e.g. final report
+    flow_log or completedAt) while still sitting in a non-terminal state."""
+    final_entry = _find_final_report_flow(task)
+    sched = task.get('_scheduler') if isinstance(task.get('_scheduler'), dict) else None
+    has_completion_signal = (
+        bool(task.get('completedAt'))
+        or (sched is not None and sched.get('lastDispatchStatus') == 'completed')
+        or final_entry is not None
+    )
+    if not has_completion_signal:
+        return False
+    ts = (final_entry.get('at') if isinstance(final_entry, dict) else None) or now_iso()
+    task['state'] = 'Done'
+    task['org'] = '皇上'
+    if not task.get('completedAt'):
+        task['completedAt'] = ts
+    sched_obj = _ensure_scheduler(task)
+    sched_obj['enabled'] = False
+    sched_obj['lastDispatchStatus'] = 'completed'
+    sched_obj['stallSince'] = None
+    task['updatedAt'] = now_iso()
+    return True
+
+
 def handle_scheduler_retry(task_id, reason=''):
     # Pre-check before acquiring lock (avoids holding lock for error paths)
     tasks = load_tasks()
@@ -1154,14 +1230,14 @@ def handle_scheduler_retry(task_id, reason=''):
     if not task:
         return {'ok': False, 'error': f'任务 {task_id} 不存在'}
     state = task.get('state', '')
-    if state in _TERMINAL_STATES or state == 'Blocked':
+    if state in _TERMINAL_STATES or state == 'Blocked' or _is_task_finalized(task):
         return {'ok': False, 'error': f'任务 {task_id} 当前状态 {state} 不支持重试'}
 
     result = {'retryCount': 0, 'state': state}
 
     def _apply(task):
         cur = task.get('state', '')
-        if cur in _TERMINAL_STATES or cur == 'Blocked':
+        if cur in _TERMINAL_STATES or cur == 'Blocked' or _is_task_finalized(task):
             return  # state changed between pre-check and lock; skip
         sched = _ensure_scheduler(task)
         sched['retryCount'] = int(sched.get('retryCount') or 0) + 1
@@ -1183,7 +1259,7 @@ def handle_scheduler_escalate(task_id, reason=''):
     if not task:
         return {'ok': False, 'error': f'任务 {task_id} 不存在'}
     state = task.get('state', '')
-    if state in _TERMINAL_STATES:
+    if state in _TERMINAL_STATES or _is_task_finalized(task):
         return {'ok': False, 'error': f'任务 {task_id} 已结束，无需升级'}
 
     sched = _ensure_scheduler(task)
@@ -1217,6 +1293,8 @@ def handle_scheduler_rollback(task_id, reason=''):
     task = next((t for t in tasks if t.get('id') == task_id), None)
     if not task:
         return {'ok': False, 'error': f'任务 {task_id} 不存在'}
+    if _is_task_finalized(task):
+        return {'ok': False, 'error': f'任务 {task_id} 已结束，不支持回滚'}
     sched = _ensure_scheduler(task)
     snapshot = sched.get('snapshot') or {}
     snap_state = snapshot.get('state')
@@ -1277,10 +1355,16 @@ def handle_scheduler_scan(threshold_sec=600):
             state = task.get('state', '')
             if not task_id or state in _TERMINAL_STATES or task.get('archived'):
                 continue
+            if _is_task_finalized(task):
+                if _reconcile_finalized_task(task):
+                    changed = True
+                continue
             if state == 'Blocked':
                 continue
 
             sched = _ensure_scheduler(task)
+            if sched.get('enabled') is False:
+                continue
             task_threshold = int(sched.get('stallThresholdSec') or threshold_sec)
             last_progress = _parse_iso(sched.get('lastProgressAt') or task.get('updatedAt'))
             if not last_progress:
@@ -1398,7 +1482,7 @@ def _startup_recover_queued_dispatches():
     for task in tasks:
         task_id = task.get('id', '')
         state = task.get('state', '')
-        if not task_id or state in _TERMINAL_STATES or task.get('archived'):
+        if not task_id or state in _TERMINAL_STATES or task.get('archived') or _is_task_finalized(task):
             continue
         sched = task.get('_scheduler') or {}
         if sched.get('lastDispatchStatus') == 'queued':
